@@ -207,6 +207,9 @@ private fun NovaContent(app: NovaApp, connection: PlayerConnection, openPlayerTi
                     library.songs.lastOrNull()?.let { connection.addToQueue(listOf(it)) }
                     albums.getOrNull(1)?.let { connection.addToQueue(it.tracks, queueSource(SourceKind.ALBUM, it.title)) }
                     mix?.let { connection.addToQueue(listOf(it.wholeTrack), queueSource(SourceKind.TRACKLIST, it.title)) }
+                    // Two songs in, so some have been played.
+                    delay(300)
+                    connection.skipTo(2)
                 }
             }
             delay(1500)

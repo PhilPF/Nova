@@ -3,6 +3,11 @@ package com.philpf.nova.ui
 import android.graphics.RenderEffect
 import android.graphics.Shader
 import androidx.compose.animation.Crossfade
+import androidx.compose.foundation.gestures.detectDragGesturesAfterLongPress
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.unit.sp
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.layout.onGloballyPositioned
@@ -364,7 +369,7 @@ fun PlayerScreen(
 
                 // Up next (and a long video's songs), peeking at the bottom: swipe up for all of it.
                 Spacer(Modifier.height(Space.section))
-                UpNextPanel(
+                QueuePanel(
                     backdrop = background,
                     connection = connection,
                     library = library,
@@ -413,15 +418,17 @@ private fun SplitColumn(
 }
 
 /**
- * What plays next, in the order it will play, as one list: first, when a long video plays
- * whole, its songs still to come; then the queue, its songs grouped by what they were added
- * as (an album, a playlist, a video's tracklist…) under a header that also takes the whole
- * group out. A song on its own names where it came from. Songs move by their handle (not
- * while shuffling: the order shown is then not the queue's) and leave by their ×. The panel is
- * as tall as what it lists.
+ * The queue, in the order it plays: the songs already played (dimmed; the last few, with the
+ * rest a tap away), the song playing (in the accent), and what comes next. Songs added
+ * together (an album, a playlist, an artist, a video's tracklist) sit together on a card of
+ * their own, whose × takes the whole group out; a long video playing whole is such a card
+ * too, its songs played, playing and to come. A song on its own names where it came from.
+ *
+ * Tap a song to play it, hold it and drag to move it (not while shuffling: the order shown is
+ * then not the queue's), swipe it sideways to take it out. The panel is as tall as its list.
  */
 @Composable
-private fun UpNextPanel(
+private fun QueuePanel(
     backdrop: Backdrop,
     connection: PlayerConnection,
     library: Library,
@@ -442,12 +449,16 @@ private fun UpNextPanel(
         waves.startAtTouch(waveColor(now?.track?.file?.art, glass.accent), touch, 0.5f, 0f)
     }
 
-    val entries = remember(state.queue) {
-        state.queue.mapIndexed { i, q -> QueueEntry(i, q.mediaId, q.title, q.artist, q.source) }
+    var showAllPlayed by remember { mutableStateOf(false) }
+    val hiddenPlayed = if (showAllPlayed) 0 else (state.played.size - PLAYED_SHOWN).coerceAtLeast(0)
+    val current = state.index
+    val entries = remember(state.queue) { state.queue.mapIndexed { i, q -> QueueEntry(i, q.mediaId, q.title, q.artist, q.source) } }
+    val order = remember(state.played, current, state.upcoming, hiddenPlayed) {
+        state.played.drop(hiddenPlayed) + listOfNotNull(current.takeIf { it >= 0 }) + state.upcoming.take(QUEUE_SHOWN)
     }
-    val blocks = remember(entries, state.upcoming) { QueueSections.upcoming(entries, state.upcoming.take(QUEUE_SHOWN)) }
-    val restOfVideo = now?.takeIf { it.chapters.isNotEmpty() }?.let { n -> (n.chapterIndex + 1 until n.chapters.size).toList() }.orEmpty()
-    val count = restOfVideo.size + state.upcoming.size
+    val blocks = remember(entries, order) { QueueSections.upcoming(entries, order) }
+    val playedSet = remember(state.played) { state.played.toSet() }
+    val videoNow = now?.takeIf { it.chapters.isNotEmpty() }
 
     // Moving a song: where each row is, which one moves and how far.
     val rowCenters = remember { mutableStateMapOf<Int, Float>() }
@@ -461,109 +472,272 @@ private fun UpNextPanel(
     }
     val target = if (dragging >= 0) dropTarget() else -1
 
+    @Composable
+    fun EntryRow(e: QueueEntry, inGroup: Boolean) {
+        val status = when {
+            e.index == current -> RowStatus.PLAYING
+            e.index in playedSet -> RowStatus.PLAYED
+            else -> RowStatus.NEXT
+        }
+        val file = library.track(e.mediaId)?.file
+        // A song on its own names where it came from.
+        val from = e.source?.takeIf { !inGroup }?.let { "${it.kind.label} · ${it.title}" }
+        val movable = canMove && status == RowStatus.NEXT
+        key(e.index, e.mediaId) {
+            QueueRow(
+                title = e.title,
+                subtitle = listOfNotNull(e.artist, from).joinToString(" · ").ifEmpty { null },
+                art = file?.art,
+                video = file?.isVideo == true,
+                status = status,
+                onClick = { connection.skipTo(e.index) },
+                onRemove = if (status != RowStatus.PLAYING) ({ connection.removeAt(e.index) }) else null,
+                onMoveStart = if (movable) ({ dragging = e.index; dragOffset = 0f }) else null,
+                onMove = { dragOffset += it },
+                onMoveEnd = {
+                    val to = dropTarget()
+                    if (dragging >= 0 && to != dragging) connection.moveItem(dragging, to)
+                    dragging = -1
+                    dragOffset = 0f
+                },
+                moving = e.index == dragging,
+                offset = if (e.index == dragging) dragOffset else 0f,
+                // Where a moved song will land: a line above or below the row it takes the place of.
+                dropLine = when {
+                    dragging < 0 || e.index != target || target == dragging -> 0
+                    target < dragging -> -1
+                    else -> 1
+                },
+                modifier = Modifier.onGloballyPositioned { rowCenters[e.index] = it.positionInRoot().y + it.size.height / 2f },
+            )
+        }
+    }
+
     GlassSurface(backdrop, Modifier.fillMaxWidth(), shape = RoundedCornerShape(Radius.panel)) {
         Box(Modifier.matchParentSize().waves(waves))
         Column(Modifier.padding(Space.inset)) {
-            SectionLabel(if (count > 0) "Up next · ${songCount(count)}" else "Up next", Modifier.padding(top = Space.gap))
-            if (count == 0) {
-                Text("Nothing after this song.", style = GlassType.callout, color = glass.textSecondary, modifier = Modifier.padding(horizontal = Space.inset, vertical = Space.small))
-            }
-            if (now != null && restOfVideo.isNotEmpty()) {
-                GroupHeader(SourceKind.TRACKLIST.label, now.track.file.title) {
-                    PlainIconButton(NovaIcon.EDIT, "Edit the tracklist", { onEditTracklist(now.track.file) }, glass.textTertiary, size = 36.dp, iconSize = 16.dp)
-                }
-                val videoGuide = glass.textTertiary.copy(alpha = 0.4f)
-                Column(
-                    Modifier.drawBehind {
-                        val x = 1.dp.toPx()
-                        drawLine(videoGuide, Offset(x, 0f), Offset(x, size.height - Space.small.toPx()), strokeWidth = 1.5.dp.toPx(), cap = androidx.compose.ui.graphics.StrokeCap.Round)
-                    },
-                ) {
-                    restOfVideo.forEach { i ->
-                        val t = now.track.file.chapterTrack(i)
-                        UpNextRow(
-                            title = t.title,
-                            subtitle = t.artist,
-                            art = null,
-                            leading = Chapters.formatTime(t.startMs),
-                            onClick = { connection.seekTo(t.startMs) },
-                        )
-                    }
+            Row(Modifier.fillMaxWidth().padding(start = Space.inset, end = Space.inset, top = Space.gap, bottom = Space.small), verticalAlignment = Alignment.Bottom) {
+                Text("Queue", style = GlassType.display.copy(fontSize = 22.sp, lineHeight = 26.sp), color = glass.textPrimary, modifier = Modifier.weight(1f))
+                if (state.upcoming.isNotEmpty()) {
+                    Text(if (state.upcoming.size == 1) "1 to come" else "${state.upcoming.size} to come", style = GlassType.caption, color = glass.textTertiary)
                 }
             }
-            val guide = glass.textTertiary.copy(alpha = 0.4f)
+            if (state.upcoming.isNotEmpty() || state.played.isNotEmpty()) {
+                Text(
+                    if (canMove) "Hold a song to move it, swipe it away to remove it." else "Swipe a song away to remove it.",
+                    style = GlassType.caption,
+                    color = glass.textTertiary,
+                    modifier = Modifier.padding(horizontal = Space.inset).padding(bottom = Space.small),
+                )
+            }
+            if (hiddenPlayed > 0) {
+                Text(
+                    "Show ${songCount(hiddenPlayed)} played before",
+                    style = GlassType.callout,
+                    color = glass.accent,
+                    modifier = Modifier
+                        .padding(horizontal = Space.small)
+                        .clip(RoundedCornerShape(Radius.row))
+                        .clickable { showAllPlayed = true }
+                        .padding(horizontal = Space.inset, vertical = Space.small),
+                )
+            }
             for (block in blocks) {
                 val source = block.source
-                if (source != null) {
-                    GroupHeader(source.kind.label, source.title) {
-                        PlainIconButton(NovaIcon.CLOSE, "Remove “${source.title}” from the queue", { connection.removeAll(block.entries.map { it.index }) }, glass.textTertiary, size = 36.dp, iconSize = 16.dp)
-                    }
-                } else {
-                    // A song on its own stands apart from the group before it.
-                    Spacer(Modifier.height(Space.small))
-                }
-                // A group's songs hang from its header by a thin line at their left.
-                Column(
-                    Modifier.drawBehind {
-                        if (source != null) {
-                            val x = 1.dp.toPx()
-                            drawLine(guide, Offset(x, 0f), Offset(x, size.height - Space.small.toPx()), strokeWidth = 1.5.dp.toPx(), cap = androidx.compose.ui.graphics.StrokeCap.Round)
+                val holdsVideo = videoNow != null && block.entries.any { it.index == current }
+                when {
+                    // The video playing whole: its own songs, on its card.
+                    holdsVideo && source == null -> QueueCard(
+                        title = videoNow!!.track.file.title,
+                        caption = "${SourceKind.TRACKLIST.label} · ${songCount(videoNow.chapters.size)}",
+                        action = { PlainIconButton(NovaIcon.EDIT, "Edit the tracklist", { onEditTracklist(videoNow.track.file) }, glass.textTertiary, size = 36.dp, iconSize = 16.dp) },
+                    ) {
+                        videoNow.chapters.indices.forEach { i ->
+                            val t = videoNow.track.file.chapterTrack(i)
+                            QueueRow(
+                                title = t.title,
+                                subtitle = t.artist,
+                                art = null,
+                                leading = Chapters.formatTime(t.startMs),
+                                status = when {
+                                    i < videoNow.chapterIndex -> RowStatus.PLAYED
+                                    i == videoNow.chapterIndex -> RowStatus.PLAYING
+                                    else -> RowStatus.NEXT
+                                },
+                                onClick = { connection.seekTo(t.startMs) },
+                            )
                         }
-                    },
-                ) {
-                for (e in block.entries) {
-                    val file = library.track(e.mediaId)?.file
-                    // A song on its own names where it came from.
-                    val from = e.source?.takeIf { source == null }?.let { "${it.kind.label}: ${it.title}" }
-                    key(e.index, e.mediaId) {
-                        UpNextRow(
-                            title = e.title,
-                            subtitle = listOfNotNull(e.artist, from).joinToString(" · ").ifEmpty { null },
-                            art = file?.art,
-                            video = file?.isVideo == true,
-                            onClick = { connection.skipTo(e.index) },
-                            onRemove = { connection.removeAt(e.index) },
-                            dragHandle = if (canMove) {
-                                Modifier.pointerInput(e.index) {
-                                    detectDragGestures(
-                                        onDragStart = {
-                                            dragging = e.index
-                                            dragOffset = 0f
-                                        },
-                                        onDragEnd = {
-                                            val to = dropTarget()
-                                            if (dragging >= 0 && to != dragging) connection.moveItem(dragging, to)
-                                            dragging = -1
-                                            dragOffset = 0f
-                                        },
-                                        onDragCancel = {
-                                            dragging = -1
-                                            dragOffset = 0f
-                                        },
-                                    ) { change, amount ->
-                                        change.consume()
-                                        dragOffset += amount.y
-                                    }
-                                }
-                            } else {
-                                null
-                            },
-                            moving = e.index == dragging,
-                            offset = if (e.index == dragging) dragOffset else 0f,
-                            // Where a moved song will land: a line above or below the row it takes the place of.
-                            dropLine = when {
-                                dragging < 0 || e.index != target || target == dragging -> 0
-                                target < dragging -> -1
-                                else -> 1
-                            },
-                            modifier = Modifier.onGloballyPositioned { rowCenters[e.index] = it.positionInRoot().y + it.size.height / 2f },
-                        )
                     }
-                }
+                    source != null -> QueueCard(
+                        title = source.title,
+                        caption = "${source.kind.label} · ${songCount(block.entries.size)}",
+                        action = {
+                            PlainIconButton(NovaIcon.CLOSE, "Remove “${source.title}” from the queue", { connection.removeAll(block.entries.map { it.index }) }, glass.textTertiary, size = 36.dp, iconSize = 16.dp)
+                        },
+                    ) {
+                        block.entries.forEach { EntryRow(it, inGroup = true) }
+                    }
+                    // On its own: inset as the songs on cards are, so pictures line up.
+                    else -> Column(Modifier.padding(horizontal = Space.inset)) { block.entries.forEach { EntryRow(it, inGroup = false) } }
                 }
             }
             if (state.upcoming.size > QUEUE_SHOWN) {
-                Text("and ${state.upcoming.size - QUEUE_SHOWN} more", style = GlassType.caption, color = glass.textTertiary, modifier = Modifier.padding(horizontal = Space.inset, vertical = Space.small))
+                Text("and ${state.upcoming.size - QUEUE_SHOWN} more", style = GlassType.caption, color = glass.textTertiary, modifier = Modifier.padding(horizontal = Space.padding, vertical = Space.small))
+            }
+            if (state.upcoming.isEmpty() && videoNow == null) {
+                Text("Nothing after this song.", style = GlassType.callout, color = glass.textSecondary, modifier = Modifier.padding(horizontal = Space.padding, vertical = Space.small))
+            }
+        }
+    }
+}
+
+/** How many songs played before show at first. */
+private const val PLAYED_SHOWN = 3
+
+private enum class RowStatus { PLAYED, PLAYING, NEXT }
+
+/**
+ * Songs that belong together, on a card of their own a shade lighter than the panel; its
+ * corners follow the panel's (the panel's radius less the margin between them).
+ */
+@Composable
+private fun QueueCard(title: String, caption: String, action: @Composable () -> Unit, rows: @Composable () -> Unit) {
+    val glass = LocalGlass.current
+    Column(
+        Modifier
+            .fillMaxWidth()
+            .padding(vertical = Space.small / 2)
+            .clip(RoundedCornerShape(Radius.panel - Space.inset))
+            .background(glass.controlFill)
+            .padding(Space.inset),
+    ) {
+        Row(Modifier.fillMaxWidth().padding(start = Space.inset, bottom = Space.small / 2), verticalAlignment = Alignment.CenterVertically) {
+            Column(Modifier.weight(1f)) {
+                Text(title, style = GlassType.headline, color = glass.textPrimary, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Text(caption, style = GlassType.caption, color = glass.textTertiary, maxLines = 1)
+            }
+            action()
+        }
+        rows()
+    }
+}
+
+/**
+ * A song in the queue: its picture (or its time, inside a video), title and artist, nothing
+ * else. Played songs are dimmed; the one playing has its title in the accent and the accent's
+ * bar at its left, as in the library's lists. Swipe it sideways to take it out; hold and drag
+ * to move it.
+ */
+@Composable
+private fun QueueRow(
+    title: String,
+    subtitle: String?,
+    art: String?,
+    status: RowStatus,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    video: Boolean = false,
+    leading: String? = null,
+    onRemove: (() -> Unit)? = null,
+    onMoveStart: (() -> Unit)? = null,
+    onMove: (Float) -> Unit = {},
+    onMoveEnd: () -> Unit = {},
+    moving: Boolean = false,
+    offset: Float = 0f,
+    dropLine: Int = 0,
+) {
+    val glass = LocalGlass.current
+    val scope = rememberCoroutineScope()
+    val swipe = remember { Animatable(0f) }
+    val danger = glass.danger
+    val lineColor = glass.accent
+    val latestRemove by rememberUpdatedState(onRemove)
+    val latestMoveStart by rememberUpdatedState(onMoveStart)
+    val latestMove by rememberUpdatedState(onMove)
+    val latestMoveEnd by rememberUpdatedState(onMoveEnd)
+    Box(
+        modifier
+            .fillMaxWidth()
+            .zIndex(if (moving) 1f else 0f)
+            .graphicsLayer { translationY = offset }
+            .drawBehind {
+                if (dropLine != 0) {
+                    val y = if (dropLine < 0) 0f else size.height
+                    drawLine(lineColor, Offset(0f, y), Offset(size.width, y), strokeWidth = 2.dp.toPx(), cap = androidx.compose.ui.graphics.StrokeCap.Round)
+                }
+                // Swiping away: the row's place reddens as it goes.
+                val f = (kotlin.math.abs(swipe.value) / size.width).coerceIn(0f, 1f)
+                if (f > 0f) drawRoundRect(danger.copy(alpha = 0.35f * minOf(1f, f * 2.5f)), cornerRadius = CornerRadius(Radius.thumb.toPx()))
+            }
+            .then(
+                if (onRemove != null) {
+                    Modifier.pointerInput(Unit) {
+                        detectHorizontalDragGestures(
+                            onDragEnd = {
+                                scope.launch {
+                                    val w = size.width.toFloat()
+                                    if (kotlin.math.abs(swipe.value) > w * 0.35f) {
+                                        swipe.animateTo(if (swipe.value < 0) -w else w, tween(160))
+                                        latestRemove?.invoke()
+                                        swipe.snapTo(0f)
+                                    } else {
+                                        swipe.animateTo(0f, tween(200))
+                                    }
+                                }
+                            },
+                            onDragCancel = { scope.launch { swipe.animateTo(0f, tween(200)) } },
+                        ) { change, amount ->
+                            change.consume()
+                            scope.launch { swipe.snapTo(swipe.value + amount) }
+                        }
+                    }
+                } else {
+                    Modifier
+                },
+            )
+            .then(
+                if (onMoveStart != null) {
+                    Modifier.pointerInput(Unit) {
+                        detectDragGesturesAfterLongPress(
+                            onDragStart = { latestMoveStart?.invoke() },
+                            onDragEnd = { latestMoveEnd() },
+                            onDragCancel = { latestMoveEnd() },
+                        ) { change, amount ->
+                            change.consume()
+                            latestMove(amount.y)
+                        }
+                    }
+                } else {
+                    Modifier
+                },
+            ),
+    ) {
+        Row(
+            Modifier
+                .fillMaxWidth()
+                .graphicsLayer {
+                    translationX = swipe.value
+                    alpha = when (status) {
+                        RowStatus.PLAYED -> 0.45f
+                        else -> 1f
+                    } * (1f - (kotlin.math.abs(swipe.value) / size.width.coerceAtLeast(1f)) * 0.7f)
+                }
+                .clip(RoundedCornerShape(Radius.thumb))
+                .background(if (moving) glass.controlFillSelected else Color.Transparent)
+                .playingMark(status == RowStatus.PLAYING, glass.accent)
+                .clickable(onClick = onClick)
+                .padding(horizontal = Space.inset, vertical = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(Space.gap),
+        ) {
+            if (leading != null) {
+                Text(leading, style = GlassType.caption, color = if (status == RowStatus.PLAYING) glass.accent else glass.textTertiary, modifier = Modifier.width(40.dp))
+            } else {
+                Artwork(art, size = 40.dp, video = video)
+            }
+            Column(Modifier.weight(1f)) {
+                Text(title, style = GlassType.body, color = if (status == RowStatus.PLAYING) glass.accent else glass.textPrimary, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                if (subtitle != null) Text(subtitle, style = GlassType.caption, color = glass.textSecondary, maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
         }
     }
@@ -575,72 +749,6 @@ private fun videoAspect(state: PlayerState): Float {
     val v = state.videoSize
     if (v.width <= 0 || v.height <= 0) return 16f / 9f
     return (v.width * v.pixelWidthHeightRatio / v.height).coerceIn(0.75f, 2.4f)
-}
-
-/** A group's header in the next panel: what it is, its name, and a button. */
-@Composable
-private fun GroupHeader(kind: String, title: String, action: @Composable () -> Unit) {
-    val glass = LocalGlass.current
-    Row(Modifier.fillMaxWidth().padding(start = Space.inset, top = Space.gap), verticalAlignment = Alignment.CenterVertically) {
-        Text(kind.uppercase(), style = GlassType.section, color = glass.accent)
-        Text("  ·  ", style = GlassType.section, color = glass.textTertiary)
-        Text(title, style = GlassType.callout, color = glass.textSecondary, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
-        action()
-    }
-}
-
-/** A song in the next panel. */
-@Composable
-private fun UpNextRow(
-    title: String,
-    subtitle: String?,
-    art: String?,
-    onClick: () -> Unit,
-    modifier: Modifier = Modifier,
-    video: Boolean = false,
-    leading: String? = null,
-    onRemove: (() -> Unit)? = null,
-    dragHandle: Modifier? = null,
-    moving: Boolean = false,
-    offset: Float = 0f,
-    dropLine: Int = 0,
-) {
-    val glass = LocalGlass.current
-    val lineColor = glass.accent
-    Row(
-        modifier
-            .fillMaxWidth()
-            .zIndex(if (moving) 1f else 0f)
-            .graphicsLayer { translationY = offset }
-            .drawBehind {
-                if (dropLine != 0) {
-                    val y = if (dropLine < 0) 0f else size.height
-                    drawLine(lineColor, Offset(Space.inset.toPx(), y), Offset(size.width - Space.inset.toPx(), y), strokeWidth = 2.dp.toPx())
-                }
-            }
-            .clip(RoundedCornerShape(Radius.panel - Space.inset))
-            .background(if (moving) glass.controlFillSelected else Color.Transparent)
-            .clickable(onClick = onClick)
-            .padding(horizontal = Space.inset, vertical = Space.small),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(Space.gap),
-    ) {
-        if (leading != null) {
-            Text(leading, style = GlassType.caption, color = glass.textTertiary, modifier = Modifier.width(44.dp))
-        } else {
-            Artwork(art, size = 42.dp, video = video)
-        }
-        Column(Modifier.weight(1f)) {
-            Text(title, style = GlassType.body, color = glass.textPrimary, maxLines = 1, overflow = TextOverflow.Ellipsis)
-            if (subtitle != null) Text(subtitle, style = GlassType.caption, color = glass.textSecondary, maxLines = 1, overflow = TextOverflow.Ellipsis)
-        }
-        if (onRemove != null) PlainIconButton(NovaIcon.CLOSE, "Remove from the queue", onRemove, glass.textTertiary, size = 36.dp, iconSize = 16.dp)
-        if (dragHandle != null) {
-            Box(dragHandle.size(36.dp).semantics { contentDescription = "Drag to move" }, contentAlignment = Alignment.Center) {
-                Icon(NovaIcon.DRAG, glass.textSecondary, Modifier.size(22.dp))
-            }
-        }
-    }
 }
 
 /** A long video's songs, the one playing marked; tapping one plays from its start. */

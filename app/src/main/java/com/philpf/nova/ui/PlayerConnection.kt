@@ -41,8 +41,10 @@ data class PlayerState(
     val repeat: Int = Player.REPEAT_MODE_OFF,
     val queue: List<QueueItem> = emptyList(),
     val index: Int = -1,
-    /** The queue's indices after the current song, in the order they will play (shuffle and repeat included). */
+    /** The queue's indices after the current song, in the order they will play (shuffle included). */
     val upcoming: List<Int> = emptyList(),
+    /** The queue's indices before the current song, in the order they played (oldest first). */
+    val played: List<Int> = emptyList(),
     val videoSize: VideoSize = VideoSize.UNKNOWN,
     /** Whether the current item has a video track (known before any frame is drawn). */
     val hasVideoTrack: Boolean = false,
@@ -98,14 +100,22 @@ class PlayerConnection(private val context: Context) {
             val item = c.getMediaItemAt(i)
             QueueItem(item.mediaId, item.mediaMetadata.title?.toString() ?: "", item.mediaMetadata.artist?.toString(), MediaItems.source(item.mediaMetadata))
         }
-        // The play order from the current song, by the timeline the player plays (once round).
+        // The play order around the current song, by the timeline the player plays (shuffle
+        // included; once through, without wrapping round, so nothing is listed twice).
         val upcoming = mutableListOf<Int>()
+        val played = mutableListOf<Int>()
         val timeline = c.currentTimeline
-        if (!timeline.isEmpty && c.currentMediaItemIndex >= 0) {
-            var i = timeline.getNextWindowIndex(c.currentMediaItemIndex, c.repeatMode.let { if (it == Player.REPEAT_MODE_ONE) Player.REPEAT_MODE_OFF else it }, c.shuffleModeEnabled)
-            while (i != C.INDEX_UNSET && i != c.currentMediaItemIndex && upcoming.size < timeline.windowCount) {
+        val current = c.currentMediaItemIndex
+        if (!timeline.isEmpty && current >= 0 && current < timeline.windowCount) {
+            var i = timeline.getNextWindowIndex(current, Player.REPEAT_MODE_OFF, c.shuffleModeEnabled)
+            while (i != C.INDEX_UNSET && upcoming.size < timeline.windowCount) {
                 upcoming += i
-                i = timeline.getNextWindowIndex(i, if (c.repeatMode == Player.REPEAT_MODE_ONE) Player.REPEAT_MODE_OFF else c.repeatMode, c.shuffleModeEnabled)
+                i = timeline.getNextWindowIndex(i, Player.REPEAT_MODE_OFF, c.shuffleModeEnabled)
+            }
+            i = timeline.getPreviousWindowIndex(current, Player.REPEAT_MODE_OFF, c.shuffleModeEnabled)
+            while (i != C.INDEX_UNSET && played.size < timeline.windowCount) {
+                played.add(0, i)
+                i = timeline.getPreviousWindowIndex(i, Player.REPEAT_MODE_OFF, c.shuffleModeEnabled)
             }
         }
         state = PlayerState(
@@ -121,6 +131,7 @@ class PlayerConnection(private val context: Context) {
             queue = queue,
             index = c.currentMediaItemIndex,
             upcoming = upcoming,
+            played = played,
             videoSize = c.videoSize,
             hasVideoTrack = c.currentTracks.containsType(C.TRACK_TYPE_VIDEO),
         )
